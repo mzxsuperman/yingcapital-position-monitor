@@ -27,6 +27,20 @@ jobs:
         run: python -m unittest discover -s tests -v
       - name: Read Binance public operations without Telegram or state writes
         run: python -m yingcapital_monitor --check-api
+      - name: Check the exported JSON against the live feeds
+        run: |
+          python -m yingcapital_monitor --export-public-feed "$RUNNER_TEMP/trades.json"
+          python - "$RUNNER_TEMP/trades.json" <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+          doc = json.loads(Path(sys.argv[1]).read_text())
+          assert doc['collection_status'] == 'ok'
+          assert {t['portfolio_id'] for t in doc['traders']} == {'5075281354358777856', '4751838302089254401', '5108371059752839168'}
+          for trader in doc['traders']:
+              assert trader['latest'] == next(iter(trader['history_7d']), None)
+          print([(t['nickname'], len(t['history_7d'])) for t in doc['traders']])
+          PY
       - name: Check live segmentation against a larger first page
         run: |
           python - <<'PY'

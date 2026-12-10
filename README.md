@@ -12,7 +12,7 @@
 
 ## 启动、测试和暂停
 
-1. 在 GitHub **Actions → Monitor public operation records → Run workflow** 选择默认分支。默认只检查官方数据，不写状态、不发送 Telegram。调度为 `*/5 * * * *`；未授权通知时定时运行同样只读。Fork 需要启用 Actions 和该工作流。GitHub 定时任务可能延迟或跳过，不是实时服务。参见 [GitHub 的 schedule 文档](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)。
+1. 在 GitHub **Actions → Monitor public operation records → Run workflow** 选择默认分支。默认采集并发布公开 JSON，不写 Telegram 状态、不发送通知。定时触发目标为每 5 分钟，避开整点，未授权通知时同样只读。Fork 需要启用 Actions 和该工作流。GitHub 定时任务可能延迟或跳过，不是实时服务。参见 [GitHub 的 schedule 文档](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)。
 2. 需要通知时，在 **Settings → Secrets and variables → Actions → Secrets** 自行添加 `TELEGRAM_BOT_TOKEN` 和 `TELEGRAM_CHAT_ID`。不要把凭据或私有聊天 ID 写进代码或日志。先手动运行工作流并选中 `test_notification`，确认收到标有“测试通知 · 不是真实交易”的消息。
 3. 验证收件后，在同页 **Variables** 新建 `MONITOR_NOTIFICATIONS_ENABLED`，设为 `true`，才允许定时任务送真实通知。删掉该变量或设为 `false` 会恢复只读运行；如要连只读抓取也暂停，在 Actions 中禁用该工作流。修改开关不会撤销已经执行的任务。
 
@@ -20,6 +20,14 @@
 
     PYTHONPATH=src python -m yingcapital_monitor --check-api
     PYTHONPATH=src python -m unittest discover -s tests -v
+
+## 公开 HTTP GET（供 ChatGPT 或脚本读取）
+
+[trades.json](https://mzxsuperman.github.io/yingcapital-position-monitor/trades.json) 不需认证。每轮采集后由 GitHub Pages 发布，Telegram 开关不影响快照。目标间隔五分钟；判断新鲜度请看 `updated_at`，不要把 GitHub 缓存或工作流停顿当成无新交易。
+
+- 每位交易员有 `latest`、按时间倒序的 `history_7d`、最近采集状态、完成时间和数据更新时间。窗口是采集开始时往前滚动 7×24 小时。
+- 正常无记录返回空数组；采集失败返回 `null`，不会伪装成没交易。有不可解析记录时标记 `partial` 或 `error`。快照只代表当前这轮，不把过期记录伪装成本轮结果。时间以 `orderUpdateTime` 优先，缺失才回退至 `orderTime`，原始缺失值仍为 `null`。
+- 只发布公开组合 ID、配置昵称和明确筛选的交易字段；不会发布账户信息、盈亏、通知凭据、原始 API 响应或监控状态分支。
 
 ## 字段、分页和失败恢复
 
