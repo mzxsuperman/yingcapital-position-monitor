@@ -182,10 +182,13 @@ class TraderConfigurationTests(unittest.TestCase):
         self.assertIn("group: yingcapital-position-monitor", workflow)
         self.assertIn("cancel-in-progress: false", workflow)
         self.assertIn("timeout-minutes: 5", workflow)
-        self.assertIn("*/5 * * * *", workflow)
+        self.assertIn("2-59/5 * * * *", workflow)
         self.assertIn("workflow_dispatch:", workflow)
         self.assertLess(workflow.index("--collect-only"), workflow.index("monitor-state.sh persist"))
         self.assertLess(workflow.index("monitor-state.sh persist"), workflow.index("--deliver-pending"))
+        self.assertIn("--export-public-feed public/trades.json", workflow)
+        self.assertIn("path: public", workflow)
+        self.assertIn("github.ref == 'refs/heads/main'", workflow)
 
 
 if __name__ == "__main__":

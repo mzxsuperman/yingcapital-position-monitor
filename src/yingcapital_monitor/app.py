@@ -3,18 +3,22 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+from collections.abc import Callable
 from datetime import datetime, timezone
 from decimal import Decimal
+from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .binance import BinanceClient, BinanceError, OperationDataUnavailable
+from .binance import BinanceClient, BinanceError, BinanceOperationsSnapshot, OperationDataUnavailable
 from .config import Settings
+from .feed import export_feed
 from .models import ACTION_LABELS, TradeEvent, parse_orders
 from .notify import TelegramNotifier
 from .state import PendingNotification, load_state, save_state
 
 
 LOGGER = logging.getLogger("yingcapital_monitor")
+SnapshotLoader = Callable[[Settings], BinanceOperationsSnapshot]
 
 
 def _now(timezone_name: str) -> str:
@@ -74,7 +78,7 @@ def _merge_seen(old: list[str], current: list[str]) -> list[str]:
     return merged
 
 
-def run_monitor(settings: Settings, *, collect_only: bool = False) -> int:
+def run_monitor(settings: Settings, *, collect_only: bool = False, snapshot_loader: SnapshotLoader | None = None) -> int:
     state = load_state(settings.state_path, settings.portfolio_id)
     notifier = TelegramNotifier(settings)
     cutoff = settings.notify_after_ms
@@ -85,7 +89,8 @@ def run_monitor(settings: Settings, *, collect_only: bool = False) -> int:
     delivery_errors = [] if collect_only else _deliver_pending(state, settings, notifier)
 
     try:
-        snapshot = BinanceClient(settings.portfolio_id).fetch_operations()
+        snapshot = (snapshot_loader(settings) if snapshot_loader is not None else
+                    BinanceClient(settings.portfolio_id).fetch_operations())
     except OperationDataUnavailable as error:
         LOGGER.error(
             "[%s] 最新操作记录当前不可用；保留独立状态，不生成提醒：%s",
@@ -196,11 +201,11 @@ def run_monitor(settings: Settings, *, collect_only: bool = False) -> int:
     return 1 if delivery_errors or new_errors else 0
 
 
-def run_monitors(settings_list: tuple[Settings, ...], *, collect_only: bool = False) -> int:
+def run_monitors(settings_list: tuple[Settings, ...], *, collect_only: bool = False, snapshot_loader: SnapshotLoader | None = None) -> int:
     failures = 0
     for settings in settings_list:
         try:
-            failures += 1 if run_monitor(settings, collect_only=collect_only) else 0
+            failures += 1 if run_monitor(settings, collect_only=collect_only, snapshot_loader=snapshot_loader) else 0
         except Exception as error:
             failures += 1
             LOGGER.error(
@@ -318,6 +323,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     group.add_argument("--collect-only", action="store_true", help="抓取并保存待发状态，不发送通知")
     group.add_argument("--deliver-pending", action="store_true", help="仅发送已持久化的待发记录")
+    parser.add_argument("--export-public-feed", type=Path, help="采集并生成公开 JSON，不发送通知；可与 --collect-only 同用")
     return parser
 
 
@@ -327,9 +333,11 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     args = build_parser().parse_args(argv)
+    if args.export_public_feed and (args.check_api or args.test_notification or args.deliver_pending):
+        return 2
     try:
         settings_list = Settings.all_from_env(
-            require_notifications=not (args.check_api or args.collect_only)
+            require_notifications=not (args.check_api or args.collect_only or args.export_public_feed)
         )
         if args.check_api:
             return check_apis(settings_list)
@@ -337,6 +345,18 @@ def main(argv: list[str] | None = None) -> int:
             return send_test(settings_list[0])
         if args.deliver_pending:
             return deliver_monitors(settings_list)
+        if args.export_public_feed:
+            result, snapshots = export_feed(settings_list, args.export_public_feed)
+            if not args.collect_only:
+                return result
+
+            def load(settings: Settings) -> BinanceOperationsSnapshot:
+                if settings.portfolio_id not in snapshots:
+                    raise OperationDataUnavailable("No complete public collection for this portfolio")
+                return snapshots[settings.portfolio_id]
+
+            pending_result = run_monitors(settings_list, collect_only=True, snapshot_loader=load)
+            return max(result, pending_result)
         return run_monitors(settings_list, collect_only=args.collect_only)
     except Exception as error:
         LOGGER.error("程序执行失败：%s（详细错误已隐藏）", type(error).__name__)

@@ -110,6 +110,7 @@ class BinanceClient:
         *,
         lookback_days: int = 7,
         page_size: int = 100,
+        end_time_ms: int | None = None,
     ) -> BinanceOperationsSnapshot:
         detail = self._request("GET", "lead-portfolio/detail")
         if not isinstance(detail, dict):
@@ -117,7 +118,7 @@ class BinanceClient:
         if str(detail.get("leadPortfolioId")) != self.portfolio_id:
             raise BinanceError("币安返回了不匹配的项目 ID")
 
-        end_time = int(time.time() * 1000)
+        end_time = end_time_ms if end_time_ms is not None else int(time.time() * 1000)
         calls = 0
 
         def read_window(start: int, end: int) -> tuple[list[dict], int, str | None]:

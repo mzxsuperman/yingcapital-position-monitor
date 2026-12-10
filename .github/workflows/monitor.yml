@@ -2,7 +2,8 @@ name: Monitor public operation records
 
 on:
   schedule:
-    - cron: '*/5 * * * *'
+    # Avoid the top of the hour: https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule
+    - cron: '2-59/5 * * * *'
   workflow_dispatch:
     inputs:
       test_notification:
@@ -29,6 +30,8 @@ jobs:
     if: ${{ !inputs.test_notification && (github.event_name != 'schedule' || vars.MONITOR_NOTIFICATIONS_ENABLED != 'true') }}
     runs-on: ubuntu-slim
     timeout-minutes: 5
+    outputs:
+      public_feed: ${{ steps.upload.outcome }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -36,7 +39,19 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
-      - run: python -m yingcapital_monitor --check-api
+      - name: Collect public trades without Telegram or state writes
+        id: collect
+        continue-on-error: true
+        run: python -m yingcapital_monitor --export-public-feed public/trades.json
+      - name: Upload only the public snapshot
+        id: upload
+        if: ${{ github.ref == 'refs/heads/main' && hashFiles('public/trades.json') != '' }}
+        uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
+        with:
+          path: public
+      - name: Report incomplete collection
+        if: ${{ steps.collect.outcome == 'failure' }}
+        run: exit 1
 
   test-notification:
     if: ${{ github.ref == 'refs/heads/main' && inputs.test_notification }}
@@ -61,29 +76,51 @@ jobs:
       contents: write
     runs-on: ubuntu-slim
     timeout-minutes: 5
+    outputs:
+      public_feed: ${{ steps.upload.outcome }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
       - name: Verify Telegram Secrets are available
+        id: prepare
+        continue-on-error: true
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
           if [[ -z "$TELEGRAM_BOT_TOKEN" || -z "$TELEGRAM_CHAT_ID" ]]; then
-            echo '缺少 TELEGRAM_BOT_TOKEN 或 TELEGRAM_CHAT_ID；不抓取或写入状态。' >&2
+            echo '缺少 Telegram Secrets；仅采集公开数据，跳过通知和状态写入。' >&2
             exit 1
           fi
       - name: Restore state
+        id: restore
+        if: ${{ steps.prepare.outcome == 'success' }}
+        continue-on-error: true
         run: bash scripts/monitor-state.sh restore
       - name: Collect verified records before sending anything
         id: collect
         continue-on-error: true
-        run: python -m yingcapital_monitor --collect-only
+        env:
+          STATE_READY: ${{ steps.restore.outcome }}
+        run: |
+          if [[ "$STATE_READY" == success ]]; then
+            python -m yingcapital_monitor --collect-only --export-public-feed public/trades.json
+          else
+            python -m yingcapital_monitor --export-public-feed public/trades.json
+          fi
+      - name: Upload only the public snapshot
+        id: upload
+        if: ${{ hashFiles('public/trades.json') != '' }}
+        uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
+        with:
+          path: public
       - name: Persist baseline and unsent events
+        if: ${{ steps.restore.outcome == 'success' }}
         run: bash scripts/monitor-state.sh persist
       - name: Send persisted pending alerts
+        if: ${{ steps.restore.outcome == 'success' }}
         id: deliver
         continue-on-error: true
         env:
@@ -91,7 +128,26 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python -m yingcapital_monitor --deliver-pending
       - name: Persist delivery results
+        if: ${{ steps.restore.outcome == 'success' }}
         run: bash scripts/monitor-state.sh persist
       - name: Propagate incomplete work after persisting state
-        if: ${{ steps.collect.outcome == 'failure' || steps.deliver.outcome == 'failure' }}
+        if: ${{ steps.prepare.outcome != 'success' || steps.restore.outcome != 'success' || steps.collect.outcome == 'failure' || steps.deliver.outcome == 'failure' }}
         run: exit 1
+
+  publish:
+    # Publish the status document even if one or more upstream collections failed.
+    if: ${{ always() && !cancelled() && github.ref == 'refs/heads/main' && (needs.read-only.outputs.public_feed == 'success' || needs.notify.outputs.public_feed == 'success') }}
+    needs: [read-only, notify]
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      # https://docs.github.com/en/pages/getting-started-with-github-pages/using-custom-workflows-with-github-pages
+      - name: Deploy public JSON to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
