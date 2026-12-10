@@ -15,7 +15,6 @@ from .state import PendingNotification, load_state, save_state
 
 
 LOGGER = logging.getLogger("yingcapital_monitor")
-MAX_SEEN_FINGERPRINTS = 2_000
 
 
 def _now(timezone_name: str) -> str:
@@ -24,7 +23,7 @@ def _now(timezone_name: str) -> str:
     except ZoneInfoNotFoundError:
         LOGGER.warning("系统缺少时区 %s，时间回退为 UTC", timezone_name)
         selected_timezone = timezone.utc
-    return datetime.now(selected_timezone).isoformat(timespec="seconds")
+    return datetime.now(selected_timezone).isoformat(timespec="milliseconds")
 
 
 def _deliver_pending(
@@ -33,11 +32,13 @@ def _deliver_pending(
     notifier: TelegramNotifier,
 ) -> list[str]:
     errors: list[str] = []
+    if not state.pending:
+        return errors
     for item in list(state.pending):
         event_id = item.event.event_id
         if not item.delivered["telegram"]:
             try:
-                notifier.send_telegram(item.event)
+                notifier.send_telegram(item.event, observed_at=item.observed_at)
                 item.delivered["telegram"] = True
                 save_state(settings.state_path, state)
                 LOGGER.info(
@@ -70,10 +71,10 @@ def _merge_seen(old: list[str], current: list[str]) -> list[str]:
         if fingerprint not in known:
             known.add(fingerprint)
             merged.append(fingerprint)
-    return merged[-MAX_SEEN_FINGERPRINTS:]
+    return merged
 
 
-def run_monitor(settings: Settings) -> int:
+def run_monitor(settings: Settings, *, collect_only: bool = False) -> int:
     state = load_state(settings.state_path, settings.portfolio_id)
     notifier = TelegramNotifier(settings)
     cutoff = settings.notify_after_ms
@@ -81,7 +82,7 @@ def run_monitor(settings: Settings) -> int:
         state.pending = [
             item for item in state.pending if item.event.operation_time > cutoff
         ]
-    delivery_errors = _deliver_pending(state, settings, notifier)
+    delivery_errors = [] if collect_only else _deliver_pending(state, settings, notifier)
 
     try:
         snapshot = BinanceClient(settings.portfolio_id).fetch_operations()
@@ -111,6 +112,9 @@ def run_monitor(settings: Settings) -> int:
 
     orders = parse_orders(snapshot.order_rows)
     now = _now(settings.timezone)
+    if snapshot.order_rows and not orders:
+        LOGGER.error("[%s] 操作记录存在但没有可识别的成交；未推进状态", settings.trader_name)
+        return 1
     fingerprints = [order.fingerprint for order in orders]
     latest_order = max(
         orders,
@@ -152,28 +156,18 @@ def run_monitor(settings: Settings) -> int:
             )
     new_orders.sort(key=lambda order: (order.operation_time, order.order_time))
 
-    if (
-        new_orders
-        and len(snapshot.order_rows) >= 100
-        and not any(fingerprint in seen for fingerprint in fingerprints)
-    ):
-        LOGGER.warning(
-            "[%s] 最新 100 条记录与旧基准没有交集，期间可能超过接口单页容量；"
-            "仍将当前可见记录逐条处理",
-            settings.trader_name,
-        )
-
     existing_pending = {item.event.event_id for item in state.pending}
     for order in new_orders:
         event = order.to_event()
         if event.event_id not in existing_pending:
-            state.pending.append(PendingNotification(event=event))
+            state.pending.append(PendingNotification(event=event, observed_at=now))
             existing_pending.add(event.event_id)
 
     state.seen_order_fingerprints = _merge_seen(
         state.seen_order_fingerprints, fingerprints
     )
-    state.updated_at = now
+    if unseen_orders or state.api_index_value != snapshot.index_value:
+        state.updated_at = now
     state.api_index_value = snapshot.index_value
     if latest_order is not None:
         previous_latest_time = state.last_order_time or 0
@@ -194,19 +188,19 @@ def run_monitor(settings: Settings) -> int:
         return 1 if delivery_errors else 0
 
     LOGGER.info(
-        "[%s] 检测到 %d 条新增真实操作记录，准备发送 Telegram",
+        "[%s] 检测到 %d 条新增真实操作记录，已加入待发队列",
         settings.trader_name,
         len(new_orders),
     )
-    new_errors = _deliver_pending(state, settings, notifier)
+    new_errors = [] if collect_only else _deliver_pending(state, settings, notifier)
     return 1 if delivery_errors or new_errors else 0
 
 
-def run_monitors(settings_list: tuple[Settings, ...]) -> int:
+def run_monitors(settings_list: tuple[Settings, ...], *, collect_only: bool = False) -> int:
     failures = 0
     for settings in settings_list:
         try:
-            failures += 1 if run_monitor(settings) else 0
+            failures += 1 if run_monitor(settings, collect_only=collect_only) else 0
         except Exception as error:
             failures += 1
             LOGGER.error(
@@ -215,6 +209,18 @@ def run_monitors(settings_list: tuple[Settings, ...]) -> int:
                 type(error).__name__,
             )
     return 1 if failures else 0
+
+
+def deliver_monitors(settings_list: tuple[Settings, ...]) -> int:
+    failures = 0
+    for settings in settings_list:
+        try:
+            state = load_state(settings.state_path, settings.portfolio_id)
+            failures += bool(_deliver_pending(state, settings, TelegramNotifier(settings)))
+        except Exception as error:
+            LOGGER.error("[%s] 待发队列处理失败：%s", settings.trader_name, type(error).__name__)
+            failures += 1
+    return int(bool(failures))
 
 
 def check_api(settings: Settings) -> int:
@@ -238,21 +244,30 @@ def check_api(settings: Settings) -> int:
         snapshot.total,
         len(orders),
     )
-    if orders:
-        latest = max(orders, key=lambda order: order.operation_time)
+    if snapshot.order_rows and not orders:
+        LOGGER.error("[%s] 操作记录存在但没有可识别的成交", settings.trader_name)
+        return 1
+    fetched = _now(settings.timezone)
+    for latest in sorted(orders, key=lambda order: order.operation_time, reverse=True)[:3]:
+        utc = datetime.fromtimestamp(latest.operation_time / 1000, timezone.utc)
+        local = utc.astimezone(ZoneInfo(settings.timezone))
         LOGGER.info(
             "[%s] 最新真实记录：action=%s symbol=%s qty=%s price=%s "
-            "operationTime=%d orderTime=%d orderUpdateTime=%d",
+            "side=%s positionSide=%s orderTime=%d orderUpdateTime=%d UTC=%s 本地=%s 抓取=%s",
             settings.trader_name,
             ACTION_LABELS[latest.action or ""],
             latest.symbol,
             latest.executed_qty,
             latest.avg_price,
-            latest.operation_time,
+            latest.side,
+            latest.position_side,
             latest.order_time,
             latest.order_update_time,
+            utc.isoformat(timespec="milliseconds"),
+            local.isoformat(timespec="milliseconds"),
+            fetched,
         )
-    else:
+    if not orders:
         LOGGER.info("[%s] 当前没有公开操作记录；空列表是有效结果", settings.trader_name)
     return 0
 
@@ -280,7 +295,7 @@ def send_test(settings: Settings) -> int:
         order_update_time=now_milliseconds,
     )
     try:
-        TelegramNotifier(settings).send_telegram(event)
+        TelegramNotifier(settings).send_telegram(event, test=True)
         LOGGER.info("Telegram 连通性测试通知已发送")
         return 0
     except Exception:
@@ -301,6 +316,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="仅发送一条 Telegram 连通性测试通知",
     )
+    group.add_argument("--collect-only", action="store_true", help="抓取并保存待发状态，不发送通知")
+    group.add_argument("--deliver-pending", action="store_true", help="仅发送已持久化的待发记录")
     return parser
 
 
@@ -312,13 +329,15 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         settings_list = Settings.all_from_env(
-            require_notifications=not args.check_api
+            require_notifications=not (args.check_api or args.collect_only)
         )
         if args.check_api:
             return check_apis(settings_list)
         if args.test_notification:
             return send_test(settings_list[0])
-        return run_monitors(settings_list)
+        if args.deliver_pending:
+            return deliver_monitors(settings_list)
+        return run_monitors(settings_list, collect_only=args.collect_only)
     except Exception as error:
         LOGGER.error("程序执行失败：%s（详细错误已隐藏）", type(error).__name__)
         return 1

@@ -10,12 +10,12 @@ from typing import Any
 ZERO = Decimal("0")
 
 ACTION_LABELS = {
-    "OPEN_LONG": "开多",
-    "OPEN_SHORT": "开空",
-    "CLOSE_LONG": "平多",
-    "CLOSE_SHORT": "平空",
-    "BUY_DIRECTION": "做多",
-    "SELL_DIRECTION": "做空",
+    "OPEN_LONG": "多头买入（开多或加仓）",
+    "OPEN_SHORT": "空头卖出（开空或加仓）",
+    "CLOSE_LONG": "多头卖出（减仓或平多）",
+    "CLOSE_SHORT": "空头买入（减仓或平空）",
+    "BUY_DIRECTION": "买入（BUY）",
+    "SELL_DIRECTION": "卖出（SELL）",
     "DIRECTION_UNCONFIRMED": "方向待确认",
 }
 
@@ -69,13 +69,13 @@ class OrderRecord:
 
     @property
     def action(self) -> str | None:
-        if self.position_side == "BOTH":
+        if self.position_side not in {"LONG", "SHORT"}:
             # 单向持仓的公开行只有 BUY/SELL，没有 reduceOnly、OPEN/CLOSE
             # 或成交前后仓位。BUY 既可能开多也可能平空，SELL 既可能开空
             # 也可能平多；网页因此只显示“做多/做空”交易方向，不声称开平。
             # totalPnl 可能在开仓行中非零，不能作为开平依据。
             return "BUY_DIRECTION" if self.side == "BUY" else "SELL_DIRECTION"
-        return ACTION_BY_SIDE.get((self.side, self.position_side))
+        return ACTION_BY_SIDE.get((self.side, self.position_side), "DIRECTION_UNCONFIRMED")
 
     @property
     def fingerprint(self) -> str:
@@ -198,7 +198,7 @@ def parse_orders(rows: list[dict[str, Any]]) -> list[OrderRecord]:
         if (
             not symbol
             or side not in {"BUY", "SELL"}
-            or position_side not in {"LONG", "SHORT", "BOTH"}
+            or not executed_qty.is_finite()
             or executed_qty == 0
             or order_time <= 0
         ):

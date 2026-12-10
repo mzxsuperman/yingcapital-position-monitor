@@ -11,6 +11,7 @@ from typing import Any
 
 BASE_URL = "https://www.binance.com/bapi/futures/v1/friendly/future/copy-trade"
 MILLISECONDS_PER_DAY = 86_400_000
+MAX_HISTORY_REQUESTS = 15
 
 
 class BinanceError(RuntimeError):
@@ -34,7 +35,7 @@ class BinanceClient:
         self,
         portfolio_id: str,
         *,
-        timeout: float = 25,
+        timeout: float = 8,
         max_attempts: int = 3,
     ) -> None:
         self.portfolio_id = portfolio_id
@@ -78,17 +79,20 @@ class BinanceClient:
             try:
                 with urllib.request.urlopen(request, timeout=self.timeout) as response:
                     result = json.loads(response.read().decode("utf-8"))
-                if (
+                if isinstance(result, dict) and result.get("code") == "11012005":
+                    last_error = BinanceError("HTTP 200，币安 code=11012005（系统繁忙）")
+                elif (
                     not isinstance(result, dict)
                     or result.get("success") is not True
                     or result.get("code") != "000000"
                 ):
                     raise BinanceError(
-                        "币安接口返回失败："
+                        "币安接口返回失败（HTTP 200）："
                         f"code={getattr(result, 'get', lambda *_: None)('code')} "
                         f"message={getattr(result, 'get', lambda *_: None)('message')}"
                     )
-                return result.get("data")
+                else:
+                    return result.get("data")
             except urllib.error.HTTPError as error:
                 last_error = error
                 if error.code not in {429, 500, 502, 503, 504}:
@@ -114,39 +118,44 @@ class BinanceClient:
             raise BinanceError("币安返回了不匹配的项目 ID")
 
         end_time = int(time.time() * 1000)
-        history = self._request(
-            "POST",
-            "lead-portfolio/order-history",
-            {
-                "portfolioId": self.portfolio_id,
-                "startTime": end_time - lookback_days * MILLISECONDS_PER_DAY,
-                "endTime": end_time,
-                "pageNumber": 1,
-                "pageSize": page_size,
-            },
-        )
-        if not isinstance(history, dict):
-            raise OperationDataUnavailable(
-                "最新操作记录 data 为空或格式无效，不能确认交易状态"
-            )
+        calls = 0
 
-        rows = history.get("list")
-        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
-            raise OperationDataUnavailable(
-                "最新操作记录 list 为空或格式无效，不能确认交易状态"
+        def read_window(start: int, end: int) -> tuple[list[dict], int, str | None]:
+            nonlocal calls
+            calls += 1
+            if calls > MAX_HISTORY_REQUESTS:
+                raise OperationDataUnavailable("操作记录超过查询预算；未推进状态")
+            data = self._request(
+                "POST", "lead-portfolio/order-history",
+                {"portfolioId": self.portfolio_id, "startTime": start, "endTime": end,
+                 "pageNumber": 1, "pageSize": page_size},
             )
+            if not isinstance(data, dict):
+                raise OperationDataUnavailable("最新操作记录 data 为空或格式无效")
+            rows, total = data.get("list"), data.get("total")
+            if (not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows)
+                    or type(total) is not int or total < len(rows)):
+                raise OperationDataUnavailable("操作记录 list 或 total 无效")
+            index = data.get("indexValue")
+            return rows, total, str(index) if index is not None else None
 
-        try:
-            total = int(history.get("total", len(rows)))
-        except (TypeError, ValueError):
-            total = len(rows)
-        return BinanceOperationsSnapshot(
-            detail=detail,
-            order_rows=rows,
-            total=total,
-            index_value=(
-                str(history["indexValue"])
-                if history.get("indexValue") is not None
-                else None
-            ),
-        )
+        def complete(start: int, end: int) -> tuple[list[dict], int, str | None]:
+            rows, total, index = read_window(start, end)
+            if len(rows) == total:
+                return rows, total, index
+            if end - start <= 2:
+                raise OperationDataUnavailable("同一时间段操作过密，无法验证完整性")
+            middle = (start + end) // 2
+            # The public endpoint's cursor pages did not reproduce the full first-page
+            # result. Overlap the window boundary by 1 ms and reconcile the union
+            # against the endpoint's count and the parent sample, or fail closed.
+            left, _, _ = complete(start, middle + 1)
+            right, _, _ = complete(middle, end)
+            key = lambda row: json.dumps(row, sort_keys=True, separators=(",", ":"))
+            combined = {key(row): row for row in left + right}
+            if len(combined) != total or not all(key(row) in combined for row in rows):
+                raise OperationDataUnavailable("分段结果与币安总数或首段样本不一致；未推进状态")
+            return list(combined.values()), total, index
+
+        rows, total, index = complete(end_time - lookback_days * MILLISECONDS_PER_DAY, end_time)
+        return BinanceOperationsSnapshot(detail, rows, total, index)

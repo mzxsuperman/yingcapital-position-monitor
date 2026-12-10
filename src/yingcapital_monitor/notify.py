@@ -19,7 +19,7 @@ def _format_order_time(milliseconds: int, timezone_name: str) -> str:
     return value.astimezone(selected_timezone).isoformat(timespec="seconds")
 
 
-def render_event(event: TradeEvent, settings: Settings) -> str:
+def render_event(event: TradeEvent, settings: Settings, *, observed_at: str | None = None) -> str:
     action = ACTION_LABELS[event.action]
     if event.action in {"BUY_DIRECTION", "SELL_DIRECTION"}:
         operation_text = f"{action}（开平待确认）"
@@ -30,8 +30,12 @@ def render_event(event: TradeEvent, settings: Settings) -> str:
             f"{action}（{side_label}；公开记录无法确认{possibilities}）"
         )
     else:
-        direction = "多" if event.action.endswith("LONG") else "空"
-        operation_text = f"{action}（{direction}）"
+        operation_text = action
+    age_text = "未知"
+    if observed_at:
+        age = datetime.fromisoformat(observed_at).timestamp() - event.operation_time / 1000
+        if age >= 0:
+            age_text = f"{int(age)} 秒"
     quote_asset = event.quote_asset or "USDT"
     notional_value = event.executed_qty * event.avg_price
     return chr(10).join(
@@ -46,6 +50,10 @@ def render_event(event: TradeEvent, settings: Settings) -> str:
             f"订单类型：{event.order_type}",
             f"已实现盈亏：{decimal_text(event.total_pnl)} {quote_asset}",
             f"操作时间：{_format_order_time(event.operation_time, settings.timezone)}",
+            f"操作时间 UTC：{_format_order_time(event.operation_time, 'UTC')}",
+            f"原始时间戳（毫秒）：orderUpdateTime={event.order_update_time} / orderTime={event.order_time}",
+            f"首次抓取：{observed_at or '未知'}；抓取时记录年龄：{age_text}",
+            "杠杆：操作记录未公开",
             f"项目 ID：{settings.portfolio_id}",
             "数据源：币安网页公开最新操作记录（只读）",
         ]
@@ -57,7 +65,7 @@ class TelegramNotifier:
         self.settings = settings
         self.timeout = timeout
 
-    def send_telegram(self, event: TradeEvent) -> None:
+    def send_telegram(self, event: TradeEvent, *, observed_at: str | None = None, test: bool = False) -> None:
         url = (
             "https://api.telegram.org/bot"
             f"{self.settings.telegram_bot_token}/sendMessage"
@@ -65,7 +73,8 @@ class TelegramNotifier:
         encoded = urllib.parse.urlencode(
             {
                 "chat_id": self.settings.telegram_chat_id,
-                "text": render_event(event, self.settings),
+                "text": ("【测试通知 · 不是真实交易】\n币安监控 Telegram 连通性测试"
+                         if test else render_event(event, self.settings, observed_at=observed_at)),
                 "disable_web_page_preview": "true",
             }
         ).encode("utf-8")
