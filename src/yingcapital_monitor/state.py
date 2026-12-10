@@ -19,9 +19,11 @@ class PendingNotification:
     delivered: dict[str, bool] = field(
         default_factory=lambda: {"telegram": False}
     )
+    observed_at: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {"event": self.event.to_dict(), "delivered": self.delivered}
+        return {"event": self.event.to_dict(), "delivered": self.delivered,
+                "observed_at": self.observed_at}
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "PendingNotification":
@@ -29,6 +31,7 @@ class PendingNotification:
         return cls(
             event=TradeEvent.from_dict(raw["event"]),
             delivered={"telegram": bool(delivered.get("telegram", False))},
+            observed_at=raw.get("observed_at"),
         )
 
 

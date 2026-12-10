@@ -7,7 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from yingcapital_monitor.app import run_monitor, run_monitors
+from yingcapital_monitor.app import deliver_monitors, run_monitor, run_monitors
 from yingcapital_monitor.binance import (
     BinanceOperationsSnapshot,
     OperationDataUnavailable,
@@ -149,7 +149,7 @@ def make_settings(directory: Path) -> tuple[Settings, ...]:
             timezone="America/New_York",
             state_path=directory / f"{portfolio_id}.json",
             telegram_bot_token="not-a-real-token",
-            telegram_chat_id="6545798564",
+            telegram_chat_id="test-chat",
         )
         for portfolio_id, name in TRADERS
     )
@@ -175,6 +175,36 @@ def snapshot(
 
 
 class MonitorTests(unittest.TestCase):
+    def test_late_duplicate_and_failed_delivery_round_trip(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            settings = make_settings(Path(directory))[0]
+            old = ROWS[settings.portfolio_id]
+            late = {**old, "orderTime": old["orderTime"] - 1,
+                    "orderUpdateTime": old["orderUpdateTime"] - 1, "positionSide": "UNKNOWN"}
+            baseline = snapshot(settings.portfolio_id, settings.trader_name, [old])
+            changed = snapshot(settings.portfolio_id, settings.trader_name, [late, old, late])
+            with patch("yingcapital_monitor.app.BinanceClient.fetch_operations",
+                       side_effect=[baseline, changed, changed]), patch(
+                "yingcapital_monitor.app.TelegramNotifier.send_telegram",
+                side_effect=[RuntimeError("transient"), None],
+            ) as send:
+                self.assertEqual(run_monitor(settings, collect_only=True), 0)
+                self.assertEqual(load_state(settings.state_path, settings.portfolio_id).pending, [])
+                self.assertEqual(run_monitor(settings, collect_only=True), 0)
+                queued = load_state(settings.state_path, settings.portfolio_id)
+                self.assertEqual(len(queued.pending), 1)
+                self.assertEqual(queued.last_order_time, old["orderUpdateTime"])
+                self.assertEqual(queued.pending[0].event.action, "BUY_DIRECTION")
+                self.assertIsNotNone(queued.pending[0].observed_at)
+                send.assert_not_called()
+                self.assertEqual(deliver_monitors((settings,)), 1)
+                self.assertFalse(load_state(settings.state_path, settings.portfolio_id).pending[0].delivered["telegram"])
+                self.assertEqual(deliver_monitors((settings,)), 0)
+                self.assertEqual(run_monitor(settings, collect_only=True), 0)
+                self.assertEqual(deliver_monitors((settings,)), 0)
+                self.assertEqual(send.call_count, 2)
+                self.assertEqual(load_state(settings.state_path, settings.portfolio_id).pending, [])
+
     def test_eight_traders_baselines_changes_and_dedup_are_independent(self) -> None:
         with tempfile.TemporaryDirectory() as directory_name:
             settings_list = make_settings(Path(directory_name))
@@ -191,7 +221,7 @@ class MonitorTests(unittest.TestCase):
             def fetch(client):
                 return current[client.portfolio_id]
 
-            def capture(notifier, event):
+            def capture(notifier, event, *, observed_at=None):
                 sent.append((notifier.settings.portfolio_id, event))
 
             with (

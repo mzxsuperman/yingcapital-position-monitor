@@ -2,7 +2,7 @@
   {
     "nickname": "熬鹰资本",
     "portfolio_id": "5075281354358777856",
-    "enabled": false
+    "enabled": true
   },
   {
     "nickname": "发烧好了呢",
@@ -20,6 +20,11 @@
     "enabled": true
   },
   {
+    "nickname": "鎏渊",
+    "portfolio_id": "5108371059752839168",
+    "enabled": true
+  },
+  {
     "nickname": "李非与",
     "portfolio_id": "5143971402699116801",
     "enabled": false
@@ -27,23 +32,23 @@
   {
     "nickname": "Q曦和Q",
     "portfolio_id": "4906886426742106368",
-    "enabled": true
+    "enabled": false
   },
   {
     "nickname": "赏你一个甜蜜蜜",
     "portfolio_id": "5141621486582775041",
-    "enabled": true
+    "enabled": false
   },
   {
     "nickname": "Sky株式会社",
     "portfolio_id": "4532994172262753536",
-    "enabled": true,
+    "enabled": false,
     "notify_after": "2026-12-02T01:04:47Z"
   },
   {
     "nickname": "先及格",
     "portfolio_id": "5279472349303626752",
-    "enabled": true,
+    "enabled": false,
     "notify_after": "2026-12-02T01:04:47Z"
   },
   {
@@ -55,7 +60,7 @@
   {
     "nickname": "abo shefaa",
     "portfolio_id": "5230962068867381760",
-    "enabled": true
+    "enabled": false
   },
   {
     "nickname": "还可以这样",
@@ -65,7 +70,7 @@
   {
     "nickname": "万箭穿心BTC",
     "portfolio_id": "5247756265911980544",
-    "enabled": true,
+    "enabled": false,
     "notify_after": "2026-12-02T02:11:08Z"
   }
 ]

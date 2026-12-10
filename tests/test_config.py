@@ -151,6 +151,10 @@ class TraderConfigurationTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         traders = json.loads((root / "traders.json").read_text(encoding="utf-8"))
         self.assertEqual(
+            {item["portfolio_id"] for item in traders if item["enabled"]},
+            {"5075281354358777856", "4751838302089254401", "5108371059752839168"},
+        )
+        self.assertEqual(
             len({item["portfolio_id"] for item in traders}),
             len(traders),
         )
@@ -164,8 +168,9 @@ class TraderConfigurationTests(unittest.TestCase):
         workflow = (root / ".github/workflows/monitor.yml").read_text(
             encoding="utf-8"
         )
-        self.assertIn("git ls-tree -r --name-only origin/monitor-state", workflow)
-        self.assertIn('TRADERS_CONFIG_PATH: "traders.json"', workflow)
+        self.assertIn("bash scripts/monitor-state.sh restore", workflow)
+        self.assertIn("TRADERS_CONFIG_PATH: traders.json", workflow)
+        self.assertIn("MONITOR_TIMEZONE: Asia/Shanghai", workflow)
         self.assertNotIn("BINANCE_TRADER_", workflow)
         self.assertNotIn("for portfolio_id in", workflow)
 
@@ -175,9 +180,12 @@ class TraderConfigurationTests(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertIn("group: yingcapital-position-monitor", workflow)
-        self.assertIn("queue: single", workflow)
         self.assertIn("cancel-in-progress: false", workflow)
         self.assertIn("timeout-minutes: 5", workflow)
+        self.assertIn("*/5 * * * *", workflow)
+        self.assertIn("workflow_dispatch:", workflow)
+        self.assertLess(workflow.index("--collect-only"), workflow.index("monitor-state.sh persist"))
+        self.assertLess(workflow.index("monitor-state.sh persist"), workflow.index("--deliver-pending"))
 
 
 if __name__ == "__main__":
