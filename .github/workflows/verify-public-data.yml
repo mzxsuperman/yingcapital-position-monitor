@@ -1,0 +1,29 @@
+name: Verify Binance public data
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    env:
+      MONITOR_TIMEZONE: Asia/Shanghai
+      PYTHONPATH: src
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - name: Unit and simulated integration tests
+        run: python -m unittest discover -s tests -v
+      - name: Read Binance public operations without Telegram or state writes
+        run: python -m yingcapital_monitor --check-api
